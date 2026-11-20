@@ -3,7 +3,6 @@
 Standalone single-checkpoint contrastive influence scoring for **Dense**, **Mixture-of-Experts (MoE)**, and **Multimodal VLM / MoE-VLM (Text / Image / Video)** Transformers in PyTorch.
 
 **Publication is pending copyright-owner approval and a code license.**
-See [PUBLICATION.md](PUBLICATION.md) for the release gate and artifact migration.
 Third-party datasets are not included.
 
 Given **one training checkpoint** $(\theta, v)$—containing model parameters $\theta$ and AdamW second-moment estimates $v$—and a **paired contrastive reference set** $\{(x_j, y_j^+, y_j^-)\}_{j=1}^M$, this package derives per-candidate influence rankings without materializing full parameter-shaped gradients per sample.
@@ -220,9 +219,6 @@ The supported stack is Python 3.11+, PyTorch 2.10.x, and Transformers 4.57.x
 (at least 4.57.1). NumPy and safetensors are direct runtime dependencies;
 the test extra also installs SciPy. Dependency ranges intentionally follow
 these tested API families. Run editable installation from a source checkout.
-
-See [PUBLICATION.md](PUBLICATION.md) for GPU checks, source-archive verification,
-licensing requirements, and reference schema migration.
 
 ---
 
