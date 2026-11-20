@@ -34,7 +34,6 @@ from contrastive_is.engine.coverage import (
 )
 from contrastive_is.engine.qload import replication_factor
 from contrastive_is.engine.reference_cache import SmallReferenceCache
-from contrastive_is.engine.reference_storage import CPUReferenceShard
 from contrastive_is.engine.samplers.conv import conv_dot, conv_norm2
 from contrastive_is.engine.samplers.embedding import (
     embedding_dot,
@@ -506,136 +505,104 @@ class InfluenceCollector:
             if kind is None:
                 continue
 
-            if self._single_sample_native and kind not in (
-                Kind.LINEAR,
-                Kind.GROUPED_EXPERT,
-            ):
-                for pname, _ in direct_params:
-                    name = canonical_name(f"{mod_name}.{pname}" if mod_name else pname)
-                    if name in self._q:
-                        self._native_targets[name] = None
-                continue
-
-            if kind == Kind.LM_HEAD:
-                self._install_lm_head(mod_name, module)
-                continue
-
-            if kind == Kind.GROUPED_EXPERT:
-                self._install_grouped_expert(mod_name, module)
-                continue
-
-            if kind == Kind.FUSED_EXPERTS_3D:
-                self._install_fused_experts_3d(mod_name, module)
-                continue
-
-            if kind == Kind.SMALL_PARAM:
-                self._small_param_modules[mod_name] = module
-                continue
-
-            if kind == Kind.GATED_RMSNORM:
-
-                def _gate_pre(
-                    _this_mod: nn.Module, inputs: Any, *, _mid: int = id(module)
-                ) -> None:
-                    if self._active is not None and len(inputs) >= 2:
-                        self._gated_gates[_mid] = inputs[1].detach()
-
-                self._handles.append(module.register_forward_pre_hook(_gate_pre))
-
-            hf_owner = self._hf_expert_owner.get(id(module))
-            checkpointed = "_checkpoint_wrapped_module" in mod_name
-
-            if checkpointed:
-
-                def _recompute_pre(
-                    _this_mod: nn.Module,
-                    inputs: Any,
-                    *,
-                    _mid: int = id(module),
-                    _hf: tuple[int, int] | None = hf_owner,
-                ) -> None:
-                    if (
-                        self._active is not None
-                        and inputs
-                        and torch._C._current_graph_task_id() >= 0
-                    ):
-                        top_x = (
-                            self._hf_expert_tokens.get(_hf) if _hf is not None else None
-                        )
-                        self._recompute_stacks[_mid].append(
-                            (
-                                inputs[0].detach(),
-                                top_x.clone() if top_x is not None else None,
-                            )
-                        )
-
-                self._handles.append(module.register_forward_pre_hook(_recompute_pre))
-
-                def _backward(
-                    this_mod: nn.Module,
-                    _grad_in: Any,
-                    grad_out: Any,
-                    *,
-                    _name: str = mod_name,
-                    _kind: Kind = kind,
-                    _mid: int = id(module),
-                ) -> None:
-                    if self._active is None:
-                        return
-                    stack = self._recompute_stacks.get(_mid)
-                    if not stack:
-                        raise RuntimeError(f"missing AC recompute activation for {_name}")
-                    if not grad_out or not isinstance(grad_out[0], Tensor):
-                        raise RuntimeError(f"missing output gradient for {_name}")
-                    act, top_x = stack.pop()
-                    if top_x is not None and len(self._boundaries) > 2:
-                        self._dispatch_hf_expert_linear(
-                            _name, this_mod, act, grad_out[0].detach(), top_x
-                        )
-                    else:
-                        self._dispatch(
-                            _name, this_mod, _kind, act, grad_out[0].detach()
-                        )
-
-                self._handles.append(module.register_full_backward_hook(_backward))
-            else:
-
-                def _forward(
-                    this_mod: nn.Module,
-                    inputs: Any,
-                    output: Any,
-                    *,
-                    _name: str = mod_name,
-                    _kind: Kind = kind,
-                    _hf: tuple[int, int] | None = hf_owner,
-                ) -> None:
-                    if self._active is None or not inputs:
-                        return
-                    if not isinstance(output, Tensor):
-                        return
-                    if not output.requires_grad:
-                        output.requires_grad_(True)
-                    captured = inputs[0].detach()
-                    top_x = self._hf_expert_tokens.get(_hf) if _hf is not None else None
-                    if top_x is not None:
-                        top_x = top_x.clone()
-
-                    def _out_grad(grad: Tensor) -> None:
-                        if top_x is not None and len(self._boundaries) > 2:
-                            self._dispatch_hf_expert_linear(
-                                _name, this_mod, captured, grad.detach(), top_x
-                            )
-                        else:
-                            self._dispatch(
-                                _name, this_mod, _kind, captured, grad.detach()
-                            )
-
-                    output.register_hook(_out_grad)
-
-                self._handles.append(module.register_forward_hook(_forward))
+            self._install_module_hooks(mod_name, module, kind, direct_params)
 
         if self._single_sample_native or self.native_oracle:
             self._install_native_parameter_hooks()
+
+    def _install_module_hooks(
+        self, mod_name: str, module: nn.Module, kind: Kind,
+        direct_params: list[tuple[str, nn.Parameter]],
+    ) -> None:
+        if self._single_sample_native and kind not in (Kind.LINEAR, Kind.GROUPED_EXPERT):
+            for pname, _ in direct_params:
+                name = canonical_name(f"{mod_name}.{pname}" if mod_name else pname)
+                if name in self._q:
+                    self._native_targets[name] = None
+            return
+        installers = {
+            Kind.LM_HEAD: self._install_lm_head,
+            Kind.GROUPED_EXPERT: self._install_grouped_expert,
+            Kind.FUSED_EXPERTS_3D: self._install_fused_experts_3d,
+        }
+        if kind in installers:
+            installers[kind](mod_name, module)
+            return
+        if kind == Kind.SMALL_PARAM:
+            self._small_param_modules[mod_name] = module
+            return
+        if kind == Kind.GATED_RMSNORM:
+            self._install_gate_capture(module)
+        if "_checkpoint_wrapped_module" in mod_name:
+            self._install_recompute_hooks(mod_name, module, kind)
+        else:
+            self._install_forward_gradient_hook(mod_name, module, kind)
+
+    def _install_gate_capture(self, module: nn.Module) -> None:
+        def capture_gate(_this_mod: nn.Module, inputs: Any) -> None:
+            if self._active is not None and len(inputs) >= 2:
+                self._gated_gates[id(module)] = inputs[1].detach()
+
+        self._handles.append(module.register_forward_pre_hook(capture_gate))
+
+    def _expert_token_snapshot(self, module: nn.Module) -> Tensor | None:
+        owner = self._hf_expert_owner.get(id(module))
+        tokens = self._hf_expert_tokens.get(owner) if owner is not None else None
+        return tokens.clone() if tokens is not None else None
+
+    def _dispatch_captured_gradient(
+        self, name: str, module: nn.Module, kind: Kind,
+        activation: Tensor, gradient: Tensor, top_x: Tensor | None,
+    ) -> None:
+        if top_x is not None and len(self._boundaries) > 2:
+            self._dispatch_hf_expert_linear(name, module, activation, gradient.detach(), top_x)
+        else:
+            self._dispatch(name, module, kind, activation, gradient.detach())
+
+    def _install_recompute_hooks(self, name: str, module: nn.Module, kind: Kind) -> None:
+        module_id = id(module)
+
+        def capture_recompute(_this_mod: nn.Module, inputs: Any) -> None:
+            if (
+                self._active is not None
+                and inputs
+                and torch._C._current_graph_task_id() >= 0
+            ):
+                self._recompute_stacks[module_id].append(
+                    (inputs[0].detach(), self._expert_token_snapshot(module))
+                )
+
+        def on_backward(this_mod: nn.Module, _grad_in: Any, grad_out: Any) -> None:
+            if self._active is None:
+                return
+            stack = self._recompute_stacks.get(module_id)
+            if not stack:
+                raise RuntimeError(f"missing AC recompute activation for {name}")
+            if not grad_out or not isinstance(grad_out[0], Tensor):
+                raise RuntimeError(f"missing output gradient for {name}")
+            activation, top_x = stack.pop()
+            self._dispatch_captured_gradient(name, this_mod, kind, activation, grad_out[0], top_x)
+
+        self._handles.append(module.register_forward_pre_hook(capture_recompute))
+        self._handles.append(module.register_full_backward_hook(on_backward))
+
+    def _install_forward_gradient_hook(self, name: str, module: nn.Module, kind: Kind) -> None:
+        def on_forward(this_mod: nn.Module, inputs: Any, output: Any) -> None:
+            if self._active is None or not inputs:
+                return
+            if not isinstance(output, Tensor):
+                return
+            if not output.requires_grad:
+                output.requires_grad_(True)
+            activation = inputs[0].detach()
+            top_x = self._expert_token_snapshot(module)
+
+            def on_gradient(gradient: Tensor) -> None:
+                self._dispatch_captured_gradient(name, this_mod, kind, activation, gradient, top_x)
+
+            output.register_hook(on_gradient)
+
+        self._handles.append(module.register_forward_hook(on_forward))
 
     def _install_native_parameter_hooks(self) -> None:
         for mod_name, module in self._model.named_modules():
@@ -660,101 +627,88 @@ class InfluenceCollector:
                         continue
 
                     def on_grad(gradient: Tensor, *, pname: str = name) -> None:
-                        if self._active is None:
-                            return
-                        target = (
-                            self.oracle_stats if self.native_oracle else self._active
-                        )
-                        assert target is not None
-                        if pname in target.seen_parameters:
-                            raise RuntimeError(f"repeated native gradient for {pname}")
-                        if self._match_native_gradient_dtype:
-                            g = gradient.detach()
-                            q_ref = self._q[pname]
-                            scale = self._precond[pname] if self._precond else None
-                            self._record_consumers(gradient, q_ref, scale)
-                            dot, norm2 = native_parameter_stats(
-                                g,
-                                q_ref,
-                                scale,
-                                fused=self._fused_reductions and not self.native_oracle,
-                            )
-                        else:
-                            g = gradient.detach().to(
-                                torch.float64
-                                if gradient.dtype == torch.float64
-                                else torch.float32
-                            )
-                            q_ref = self._full(self._q[pname])
-                            assert q_ref is not None
-                            scale = (
-                                self._full(self._precond[pname])
-                                if self._precond and pname in self._precond
-                                else None
-                            )
-                            self._record_consumers(gradient, q_ref, scale)
-                            if scale is not None:
-                                g = g * scale.to(device=g.device, dtype=g.dtype)
-                            if self._fused_reductions:
-                                d, n = paired_stats(g, q_ref, fused=True)
-                                dot, norm2 = d[0], n[0]
-                            else:
-                                dot = (
-                                    g.double()
-                                    * q_ref.to(device=g.device, dtype=torch.float64)
-                                ).sum()
-                                norm2 = g.double().square().sum()
-
-                        if self.native_oracle and self.oracle_stats is not None:
-                            self.oracle_stats.add_dot(dot)
-                            self.oracle_stats.add_gamma_sq(norm2)
-                            self.oracle_stats.seen_parameters.add(pname)
-                            self.oracle_stats.record_component(pname, dot, norm2)
-                            if (
-                                self.oracle_eps_stats is not None
-                                and scale is not None
-                                and self.eps_scale_threshold is not None
-                            ):
-                                q_full = self._full(self._q[pname])
-                                s_full = self._full(scale)
-                                assert q_full is not None and s_full is not None
-                                s_dev = s_full.to(device=g.device)
-                                q_dev = q_full.to(device=g.device)
-                                mask = s_dev >= self.eps_scale_threshold
-                                scaled = (
-                                    g.to(
-                                        torch.float64
-                                        if g.dtype == torch.float64
-                                        else torch.float32
-                                    )
-                                    * s_dev
-                                    if self._match_native_gradient_dtype
-                                    else g
-                                )
-                                self.oracle_eps_stats.add_dot(
-                                    (scaled.double() * q_dev.double() * mask).sum()
-                                )
-                                self.oracle_eps_stats.add_gamma_sq(
-                                    (scaled.double().square() * mask).sum()
-                                )
-                        if pname in self._native_targets:
-                            if (
-                                self._match_native_gradient_dtype
-                                and self.native_oracle
-                                and self._fused_reductions
-                            ):
-                                dot, norm2 = native_parameter_stats(
-                                    g, self._q[pname], scale, fused=True
-                                )
-                            self._active.add_dot(dot)
-                            self._active.add_gamma_sq(norm2)
-                            self._active.seen_parameters.add(pname)
-                            self._active.record_component(pname, dot, norm2)
-                            self._active.n_modules += 1
+                        self._collect_native_gradient(pname, gradient)
 
                     self._native_handles[id(param)] = param.register_hook(on_grad)
 
             self._handles.append(module.register_forward_pre_hook(capture_native))
+
+    def _native_gradient_stats(
+        self, name: str, gradient: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Any]:
+        if self._match_native_gradient_dtype:
+            value = gradient.detach()
+            reference = self._q[name]
+            scale = self._precond[name] if self._precond else None
+            self._record_consumers(gradient, reference, scale)
+            dot, norm2 = native_parameter_stats(
+                value, reference, scale,
+                fused=self._fused_reductions and not self.native_oracle,
+            )
+        else:
+            dtype = torch.float64 if gradient.dtype == torch.float64 else torch.float32
+            value = gradient.detach().to(dtype)
+            reference = self._full(self._q[name])
+            assert reference is not None
+            scale = (
+                self._full(self._precond[name])
+                if self._precond and name in self._precond else None
+            )
+            self._record_consumers(gradient, reference, scale)
+            if scale is not None:
+                value = value * scale.to(device=value.device, dtype=value.dtype)
+            if self._fused_reductions:
+                dots, norms = paired_stats(value, reference, fused=True)
+                dot, norm2 = dots[0], norms[0]
+            else:
+                dot = (value.double() * reference.to(device=value.device, dtype=torch.float64)).sum()
+                norm2 = value.double().square().sum()
+        return dot, norm2, value, scale
+
+    @staticmethod
+    def _record_parameter_stats(
+        target: SampleStats, name: str, dot: Tensor, norm2: Tensor
+    ) -> None:
+        target.add_dot(dot)
+        target.add_gamma_sq(norm2)
+        target.seen_parameters.add(name)
+        target.record_component(name, dot, norm2)
+
+    def _record_native_eps_stats(self, name: str, value: Tensor, scale: Any) -> None:
+        if (
+            self.oracle_eps_stats is None
+            or scale is None
+            or self.eps_scale_threshold is None
+        ):
+            return
+        reference = self._full(self._q[name])
+        full_scale = self._full(scale)
+        assert reference is not None and full_scale is not None
+        scale_device = full_scale.to(device=value.device)
+        reference_device = reference.to(device=value.device)
+        mask = scale_device >= self.eps_scale_threshold
+        if self._match_native_gradient_dtype:
+            dtype = torch.float64 if value.dtype == torch.float64 else torch.float32
+            value = value.to(dtype) * scale_device
+        self.oracle_eps_stats.add_dot((value.double() * reference_device.double() * mask).sum())
+        self.oracle_eps_stats.add_gamma_sq((value.double().square() * mask).sum())
+
+    def _collect_native_gradient(self, name: str, gradient: Tensor) -> None:
+        if self._active is None:
+            return
+        target = self.oracle_stats if self.native_oracle else self._active
+        assert target is not None
+        if name in target.seen_parameters:
+            raise RuntimeError(f"repeated native gradient for {name}")
+        dot, norm2, value, scale = self._native_gradient_stats(name, gradient)
+        if self.native_oracle and self.oracle_stats is not None:
+            self._record_parameter_stats(self.oracle_stats, name, dot, norm2)
+            self._record_native_eps_stats(name, value, scale)
+        if name in self._native_targets:
+            if self._match_native_gradient_dtype and self.native_oracle and self._fused_reductions:
+                dot, norm2 = native_parameter_stats(value, self._q[name], scale, fused=True)
+            self._record_parameter_stats(self._active, name, dot, norm2)
+            self._active.n_modules += 1
 
     def _install_lm_head(self, mod_name: str, module: nn.Module) -> None:
         if not hasattr(module, "_ghost_chunk_observer"):

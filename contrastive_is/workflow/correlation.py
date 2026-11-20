@@ -253,7 +253,8 @@ def render_correlation_markdown(summary: dict[str, Any]) -> str:
         "",
         "## Primary Cosine Influence Correlations",
         "",
-        "| Stratum | Population | Quality Axis | Labeled N | Spearman rho | 95% Bootstrap CI | Pearson r | Top 20% - Bottom 20% |",
+        "| Stratum | Population | Quality Axis | Labeled N | Spearman rho | "
+        "95% Bootstrap CI | Pearson r | Top 20% - Bottom 20% |",
         "| --- | ---: | --- | ---: | ---: | --- | ---: | ---: |",
     ]
     for stratum, sdata in summary["strata"].items():

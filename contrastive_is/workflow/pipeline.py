@@ -4,8 +4,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import tomllib
 from typing import Any
+import tomllib
 
 from contrastive_is.models.profile import get_profile
 

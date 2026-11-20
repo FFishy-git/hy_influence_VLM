@@ -5,10 +5,14 @@ import pytest
 import torch
 import torch.nn as nn
 
-from contrastive_is.engine.coverage import assert_coverage, build_coverage
+from contrastive_is.engine.coverage import Kind, assert_coverage, build_coverage, classify_module
 from contrastive_is.models import (
+    ChunkWiseLinear,
     DEFAULT_PROFILE,
+    GroupedLinear,
     MOE_VLM_FROZEN_VISION_PROFILE,
+    MoeRMSNormGated,
+    RMSNorm,
     untie_shared_parameters,
 )
 
@@ -56,3 +60,29 @@ def test_vlm_profile_distinguishes_frozen_vision_backbone_from_adaptor():
     assert p.expected_to_lack_v("visual.merger.mlp.0.weight") is False
     assert p.in_scoring_scope("mtp_block.head.weight") is False
     assert p.in_scoring_scope("language_model.layers.0.mlp.weight") is True
+
+
+@pytest.mark.parametrize("module, expected", [
+    (nn.Linear(3, 3), Kind.LINEAR),
+    (nn.Embedding(5, 3), Kind.EMBEDDING),
+    (nn.LayerNorm(3), Kind.LAYERNORM),
+    (nn.RMSNorm(3), Kind.RMSNORM),
+    (RMSNorm(3), Kind.RMSNORM),
+    (MoeRMSNormGated(3), Kind.GATED_RMSNORM),
+    (ChunkWiseLinear(3, 5), Kind.LM_HEAD),
+    (GroupedLinear(2, 3, 3), Kind.GROUPED_EXPERT),
+    (nn.Conv1d(3, 3, 1), Kind.CONV),
+    (nn.Identity(), None),
+])
+def test_classification_preserves_module_families(module, expected):
+    assert classify_module(module) == expected
+
+
+def test_fused_expert_classification_requires_both_3d_parameters():
+    module = nn.Module()
+    module.register_parameter("gate_up_proj", nn.Parameter(torch.ones(2, 3, 4)))
+    assert classify_module(module) is None
+    module.register_parameter("down_proj", nn.Parameter(torch.ones(2, 4, 3)))
+    assert classify_module(module) == Kind.FUSED_EXPERTS_3D
+    module.register_parameter("down_proj", nn.Parameter(torch.ones(4, 3)))
+    assert classify_module(module) is None

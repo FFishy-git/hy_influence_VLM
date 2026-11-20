@@ -52,6 +52,20 @@ def _mro_names(module: nn.Module) -> set[str]:
     return {cls.__name__ for cls in type(module).__mro__}
 
 
+def _has_fused_experts(module: nn.Module) -> bool:
+    projections = (getattr(module, name, None) for name in ("gate_up_proj", "down_proj"))
+    return all(isinstance(param, nn.Parameter) and param.ndim == 3 for param in projections)
+
+
+def _is_rmsnorm(module: nn.Module, mro: set[str]) -> bool:
+    native_rmsnorm = getattr(nn, "RMSNorm", None)
+    if native_rmsnorm is not None and isinstance(module, native_rmsnorm):
+        return True
+    return any("RMSNorm" in name for name in mro) and (
+        hasattr(module, "variance_epsilon") or hasattr(module, "eps")
+    )
+
+
 def classify_module(module: nn.Module, name: str = "") -> Kind | None:
     """Return the sampler :class:`Kind` for a module owning direct parameters."""
     mro = _mro_names(module)
@@ -60,28 +74,18 @@ def classify_module(module: nn.Module, name: str = "") -> Kind | None:
         return Kind.LM_HEAD
     if "GroupedLinear" in mro:
         return Kind.GROUPED_EXPERT
-    gate_up = getattr(module, "gate_up_proj", None)
-    down = getattr(module, "down_proj", None)
-    if (
-        isinstance(gate_up, nn.Parameter)
-        and isinstance(down, nn.Parameter)
-        and gate_up.ndim == 3
-        and down.ndim == 3
-    ):
+    if _has_fused_experts(module):
         return Kind.FUSED_EXPERTS_3D
-    if isinstance(module, nn.Linear):
-        return Kind.LINEAR
-    if isinstance(module, nn.Embedding):
-        return Kind.EMBEDDING
-    if isinstance(module, nn.LayerNorm):
-        return Kind.LAYERNORM
+    for module_type, kind in (
+        (nn.Linear, Kind.LINEAR),
+        (nn.Embedding, Kind.EMBEDDING),
+        (nn.LayerNorm, Kind.LAYERNORM),
+    ):
+        if isinstance(module, module_type):
+            return kind
     if "MoeRMSNormGated" in mro or "RMSNormGated" in mro:
         return Kind.GATED_RMSNORM
-    native_rmsnorm = getattr(nn, "RMSNorm", None)
-    if (native_rmsnorm is not None and isinstance(module, native_rmsnorm)) or (
-        any("RMSNorm" in n for n in mro)
-        and (hasattr(module, "variance_epsilon") or hasattr(module, "eps"))
-    ):
+    if _is_rmsnorm(module, mro):
         return Kind.RMSNORM
     if isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
         return Kind.CONV

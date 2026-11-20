@@ -101,7 +101,7 @@ def run_demo(work_dir: Path) -> dict:
 
     # Run a few AdamW steps so exp_avg_sq is populated across routed experts and dense layers.
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(0.9, 0.95), eps=1e-8)
-    for step in range(4):
+    for _ in range(4):
         ids = torch.randint(4, len(tokenizer), (2, 12))
         logits = model(input_ids=ids).logits
         loss = F.cross_entropy(

@@ -143,6 +143,30 @@ def test_norm_and_gated_rmsnorm_samplers_match_autograd():
     torch.testing.assert_close(gated_n2, torch.tensor(want_g_n2, dtype=DT))
 
 
+def test_embedding_norms_handle_empty_samples_and_loss_scaling():
+    indices = torch.tensor([0, 0, 1, 1, 2])
+    backprop = torch.tensor([[1.0, 2.0]] * 5, dtype=DT)
+    boundaries = [0, 0, 2, 5, 5]
+    weight_scale = torch.tensor([[9.0, 9.0], [2.0, 3.0], [4.0, 5.0]], dtype=DT)
+    options = {"padding_idx": 0, "scale": 2.0}
+    torch.testing.assert_close(
+        embedding_norm2(indices, backprop, boundaries, **options),
+        torch.tensor([0.0, 0.0, 100.0, 0.0], dtype=DT),
+    )
+    torch.testing.assert_close(
+        embedding_preconditioned_norm2(
+            indices, backprop, boundaries, weight_scale=weight_scale, **options
+        ),
+        torch.tensor([0.0, 0.0, 1104.0, 0.0], dtype=DT),
+    )
+    torch.testing.assert_close(
+        embedding_norm2(indices[:0], backprop[:0], [0, 0]),
+        torch.zeros(1, dtype=DT),
+    )
+    with pytest.raises(ValueError, match="at least one segment"):
+        embedding_norm2(indices[:0], backprop[:0], [0])
+
+
 def test_depthwise_conv_and_small_param_samplers_match_autograd():
     torch.manual_seed(14)
     c, k = 4, 3
@@ -168,18 +192,18 @@ def test_depthwise_conv_and_small_param_samplers_match_autograd():
     torch.testing.assert_close(got_dot, torch.tensor(want_dot, dtype=DT))
     torch.testing.assert_close(got_n2, torch.tensor(want_n2, dtype=DT))
 
-    A_log = torch.randn(4, dtype=DT, requires_grad=True)
+    a_log = torch.randn(4, dtype=DT, requires_grad=True)
     dt_bias = torch.randn(4, dtype=DT, requires_grad=True)
     acts = [torch.randn(5, 4, dtype=DT) for _ in range(2)]
     refs = [torch.randn(4, dtype=DT), torch.randn(4, dtype=DT)]
 
     def sample_loss(i: int) -> torch.Tensor:
-        return (-A_log.exp() * F.softplus(acts[i] + dt_bias)).sum()
+        return (-a_log.exp() * F.softplus(acts[i] + dt_bias)).sum()
 
-    grads = per_sample_param_grads([A_log, dt_bias], sample_loss, 2)
+    grads = per_sample_param_grads([a_log, dt_bias], sample_loss, 2)
     s_dot = small_param_dot(grads, refs)
     s_n2 = small_param_norm2(grads)
     for i in range(2):
-        g_a, g_b = torch.autograd.grad(sample_loss(i), (A_log, dt_bias), retain_graph=True)
+        g_a, g_b = torch.autograd.grad(sample_loss(i), (a_log, dt_bias), retain_graph=True)
         assert float(s_dot[i]) == pytest.approx(float((g_a * refs[0]).sum() + (g_b * refs[1]).sum()))
         assert float(s_n2[i]) == pytest.approx(float(g_a.square().sum() + g_b.square().sum()))

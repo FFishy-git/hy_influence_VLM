@@ -26,7 +26,7 @@ import torch.distributed as dist
 from contrastive_is.data.processor import SampleProcessor
 from contrastive_is.engine.dcp import load_adamw_scales, strict_restore
 from contrastive_is.models.loader import apply_fsdp2, load_hf_model
-from contrastive_is.models.profile import get_profile
+from contrastive_is.models.profile import ModelProfile, get_profile
 from contrastive_is.workflow.correlation import (
     evaluate_correlation,
     render_correlation_markdown,
@@ -153,9 +153,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def main() -> int:
-    args = parse_args()
-
+def _initialize_runtime(dtype_name: str) -> tuple[int, int, torch.device, torch.dtype]:
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size > 1 and not dist.is_initialized():
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -175,6 +173,19 @@ def main() -> int:
         logging.INFO if rank == 0 else logging.WARNING
     )
 
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    device = (
+        torch.device("cuda", local_rank)
+        if torch.cuda.is_available()
+        else torch.device("cpu")
+    )
+    dtype = _DTYPE_MAP[dtype_name]
+    if device.type == "cpu" and dtype == torch.bfloat16:
+        dtype = torch.float32
+    return rank, world_size, device, dtype
+
+
+def _prepare_paths(args: argparse.Namespace, rank: int) -> tuple[Path, Path, Path, Path]:
     dataset_dir = args.dataset_dir.resolve()
     pairs_file = dataset_dir / "reference_pairs.jsonl"
     candidates_file = dataset_dir / "candidates.jsonl"
@@ -197,28 +208,12 @@ def main() -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
     if dist.is_initialized():
         dist.barrier()
+    return pairs_file, candidates_file, labels_file, out_dir
 
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    device = (
-        torch.device("cuda", local_rank)
-        if torch.cuda.is_available()
-        else torch.device("cpu")
-    )
-    dtype = _DTYPE_MAP[args.dtype]
-    if device.type == "cpu" and dtype == torch.bfloat16:
-        dtype = torch.float32
 
-    profile = get_profile(args.profile)
-    if rank == 0:
-        logging.info(
-            "Loading VLM checkpoint %s (dtype=%s, profile=%s, world_size=%d, fsdp2=%s)",
-            args.model,
-            dtype,
-            profile.name,
-            world_size,
-            args.fsdp2,
-        )
-
+def _load_study_model(
+    args: argparse.Namespace, device: torch.device, dtype: torch.dtype, profile: ModelProfile
+) -> torch.nn.Module:
     use_fsdp_shard = args.fsdp2 and dist.is_initialized()
     model = load_hf_model(
         args.model,
@@ -233,15 +228,13 @@ def main() -> int:
         apply_fsdp2(model)
     if args.dcp is not None:
         strict_restore(model, args.dcp.resolve())
+    return model
 
-    processor = SampleProcessor.from_pretrained(
-        args.tokenizer or args.model,
-        multimodal=True,
-        max_pixels=args.max_pixels,
-        max_total_pixels=args.max_total_pixels,
-    )
-    checkpoint_id = str(args.dcp.resolve() if args.dcp is not None else args.model)
 
+def _prepare_reference(
+    args: argparse.Namespace, model: torch.nn.Module, processor: SampleProcessor,
+    profile: ModelProfile, checkpoint_id: str, pairs_file: Path, out_dir: Path, rank: int,
+) -> tuple[Path, dict]:
     if args.reuse_q_dir is not None:
         q_dir = args.reuse_q_dir.resolve()
         ref_summary = {"q_dir": str(q_dir), "reused": True}
@@ -263,7 +256,12 @@ def main() -> int:
             verify_reference_dir(q_dir, workers=4, mode="full")
         if dist.is_initialized():
             dist.barrier()
+    return q_dir, ref_summary
 
+
+def _load_preconditioner(
+    args: argparse.Namespace, model: torch.nn.Module, profile: ModelProfile
+) -> dict | None:
     params = {
         n: p
         for n, p in model.named_parameters()
@@ -272,6 +270,65 @@ def main() -> int:
     scales = None
     if args.dcp is not None and not args.unpreconditioned:
         scales, _ = load_adamw_scales(params, args.dcp.resolve())
+    return scales
+
+
+def _write_completion(
+    out_dir: Path, labels_file: Path, ref_summary: dict, score_res: dict,
+    *, strict_population: bool,
+) -> None:
+    corr_dir = out_dir / "correlation"
+    corr_summary = evaluate_correlation(
+        out_dir / "score" / "ranked_scores.jsonl",
+        labels_file,
+        out_dir=corr_dir,
+        strict_population=strict_population,
+    )
+    report_md = render_correlation_markdown(corr_summary)
+    print("\n" + report_md)
+    (out_dir / "study_completion.json").write_text(
+        json.dumps(
+            {
+                "status": "passed",
+                "reference": ref_summary,
+                "score_audit": score_res["audit"],
+                "correlation_summary_path": corr_summary["summary_path"],
+                "correlation_report_path": corr_summary["report_path"],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def main() -> int:
+    args = parse_args()
+    rank, world_size, device, dtype = _initialize_runtime(args.dtype)
+    pairs_file, candidates_file, labels_file, out_dir = _prepare_paths(args, rank)
+    profile = get_profile(args.profile)
+    if rank == 0:
+        logging.info(
+            "Loading VLM checkpoint %s (dtype=%s, profile=%s, world_size=%d, fsdp2=%s)",
+            args.model,
+            dtype,
+            profile.name,
+            world_size,
+            args.fsdp2,
+        )
+    model = _load_study_model(args, device, dtype, profile)
+    processor = SampleProcessor.from_pretrained(
+        args.tokenizer or args.model,
+        multimodal=True,
+        max_pixels=args.max_pixels,
+        max_total_pixels=args.max_total_pixels,
+    )
+    checkpoint_id = str(args.dcp.resolve() if args.dcp is not None else args.model)
+    q_dir, ref_summary = _prepare_reference(
+        args, model, processor, profile, checkpoint_id, pairs_file, out_dir, rank,
+    )
+    scales = _load_preconditioner(args, model, profile)
 
     score_dir = out_dir / "score"
     score_res = score_candidates(
@@ -291,29 +348,9 @@ def main() -> int:
     )
 
     if rank == 0:
-        corr_dir = out_dir / "correlation"
-        corr_summary = evaluate_correlation(
-            score_dir / "ranked_scores.jsonl",
-            labels_file,
-            out_dir=corr_dir,
+        _write_completion(
+            out_dir, labels_file, ref_summary, score_res,
             strict_population=(args.max_candidates is None),
-        )
-        report_md = render_correlation_markdown(corr_summary)
-        print("\n" + report_md)
-        (out_dir / "study_completion.json").write_text(
-            json.dumps(
-                {
-                    "status": "passed",
-                    "reference": ref_summary,
-                    "score_audit": score_res["audit"],
-                    "correlation_summary_path": corr_summary["summary_path"],
-                    "correlation_report_path": corr_summary["report_path"],
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
-            encoding="utf-8",
         )
 
     if dist.is_initialized():

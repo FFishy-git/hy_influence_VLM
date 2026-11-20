@@ -296,7 +296,9 @@ class GatedDeltaNet(nn.Module):
         device: torch.device | str | None = None,
     ) -> None:
         super().__init__()
-        self.A_log = nn.Parameter(torch.randn(hidden_size, dtype=dtype, device=device) * 0.1)
+        self.register_parameter(
+            "A_log", nn.Parameter(torch.randn(hidden_size, dtype=dtype, device=device) * 0.1)
+        )
         self.dt_bias = nn.Parameter(torch.zeros(hidden_size, dtype=dtype, device=device))
         self.conv1d = nn.Conv1d(
             hidden_size,

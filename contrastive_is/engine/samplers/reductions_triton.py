@@ -11,70 +11,70 @@ SCALED_FP32_PARTIALS = False
 
 @triton.jit
 def _partial(
-    G,
-    Q,
-    D,
-    N,
-    ELEMENTS: tl.constexpr,
-    CHUNKS: tl.constexpr,
-    BLOCK: tl.constexpr,
+    gradient,
+    reference,
+    dot_parts,
+    norm_parts,
+    elements: tl.constexpr,
+    chunks: tl.constexpr,
+    block: tl.constexpr,
 ):
-    group, chunk = tl.program_id(0) // CHUNKS, tl.program_id(0) % CHUNKS
-    offsets = chunk * BLOCK + tl.arange(0, BLOCK)
-    g = tl.load(G + group * ELEMENTS + offsets, offsets < ELEMENTS, 0).to(tl.float64)
-    q = tl.load(Q + group * ELEMENTS + offsets, offsets < ELEMENTS, 0).to(tl.float64)
-    tl.store(D + group * CHUNKS + chunk, tl.sum(g * q, axis=0))
-    tl.store(N + group * CHUNKS + chunk, tl.sum(g * g, axis=0))
+    group, chunk = tl.program_id(0) // chunks, tl.program_id(0) % chunks
+    offsets = chunk * block + tl.arange(0, block)
+    g = tl.load(gradient + group * elements + offsets, offsets < elements, 0).to(tl.float64)
+    q = tl.load(reference + group * elements + offsets, offsets < elements, 0).to(tl.float64)
+    tl.store(dot_parts + group * chunks + chunk, tl.sum(g * q, axis=0))
+    tl.store(norm_parts + group * chunks + chunk, tl.sum(g * g, axis=0))
 
 
 @triton.jit
 def _finish(
-    D,
-    N,
-    OD,
-    ON,
-    CHUNKS: tl.constexpr,
-    OUT_CHUNKS: tl.constexpr,
-    BLOCK: tl.constexpr,
+    dot_parts,
+    norm_parts,
+    out_dot,
+    out_norm,
+    chunks: tl.constexpr,
+    out_chunks: tl.constexpr,
+    block: tl.constexpr,
 ):
-    group = tl.program_id(0) // OUT_CHUNKS
-    chunk = tl.program_id(0) % OUT_CHUNKS
-    offsets = chunk * BLOCK + tl.arange(0, BLOCK)
-    d = tl.load(D + group * CHUNKS + offsets, offsets < CHUNKS, 0)
-    n = tl.load(N + group * CHUNKS + offsets, offsets < CHUNKS, 0)
-    tl.store(OD + group * OUT_CHUNKS + chunk, tl.sum(d, axis=0))
-    tl.store(ON + group * OUT_CHUNKS + chunk, tl.sum(n, axis=0))
+    group = tl.program_id(0) // out_chunks
+    chunk = tl.program_id(0) % out_chunks
+    offsets = chunk * block + tl.arange(0, block)
+    d = tl.load(dot_parts + group * chunks + offsets, offsets < chunks, 0)
+    n = tl.load(norm_parts + group * chunks + offsets, offsets < chunks, 0)
+    tl.store(out_dot + group * out_chunks + chunk, tl.sum(d, axis=0))
+    tl.store(out_norm + group * out_chunks + chunk, tl.sum(n, axis=0))
 
 
 @triton.jit
 def _scaled_partial(
-    G,
-    S,
-    Q,
-    EXPERTS,
-    D,
-    N,
-    ELEMENTS: tl.constexpr,
-    EXPERT_ELEMENTS: tl.constexpr,
-    ROW_OFFSET: tl.constexpr,
-    CHUNKS: tl.constexpr,
-    ROUND_BF16: tl.constexpr,
-    BLOCK: tl.constexpr,
-    FP32_PARTIALS: tl.constexpr = False,
+    gradient,
+    scales,
+    reference,
+    experts,
+    dot_parts,
+    norm_parts,
+    elements: tl.constexpr,
+    expert_elements: tl.constexpr,
+    row_offset: tl.constexpr,
+    chunks: tl.constexpr,
+    round_bf16: tl.constexpr,
+    block: tl.constexpr,
+    fp32_partials: tl.constexpr = False,
 ):
-    group, chunk = tl.program_id(0) // CHUNKS, tl.program_id(0) % CHUNKS
-    offsets = chunk * BLOCK + tl.arange(0, BLOCK)
-    expert = tl.load(EXPERTS + group).to(tl.int64)
-    weight_offsets = expert * EXPERT_ELEMENTS + ROW_OFFSET + offsets
-    raw = tl.load(G + group * ELEMENTS + offsets, offsets < ELEMENTS, 0)
-    if ROUND_BF16:
+    group, chunk = tl.program_id(0) // chunks, tl.program_id(0) % chunks
+    offsets = chunk * block + tl.arange(0, block)
+    expert = tl.load(experts + group).to(tl.int64)
+    weight_offsets = expert * expert_elements + row_offset + offsets
+    raw = tl.load(gradient + group * elements + offsets, offsets < elements, 0)
+    if round_bf16:
         raw = raw.to(tl.bfloat16).to(tl.float32)
-    scale = tl.load(S + weight_offsets, offsets < ELEMENTS, 0)
-    accumulation_dtype = tl.float32 if FP32_PARTIALS else tl.float64
+    scale = tl.load(scales + weight_offsets, offsets < elements, 0)
+    accumulation_dtype = tl.float32 if fp32_partials else tl.float64
     g = (raw * scale).to(accumulation_dtype)
-    q = tl.load(Q + weight_offsets, offsets < ELEMENTS, 0).to(accumulation_dtype)
-    tl.store(D + group * CHUNKS + chunk, tl.sum(g * q, axis=0))
-    tl.store(N + group * CHUNKS + chunk, tl.sum(g * g, axis=0))
+    q = tl.load(reference + weight_offsets, offsets < elements, 0).to(accumulation_dtype)
+    tl.store(dot_parts + group * chunks + chunk, tl.sum(g * q, axis=0))
+    tl.store(norm_parts + group * chunks + chunk, tl.sum(g * g, axis=0))
 
 
 def _merge(

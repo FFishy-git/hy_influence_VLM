@@ -4,7 +4,6 @@ from __future__ import annotations
 import pytest
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
@@ -158,6 +157,57 @@ def test_gdn_and_chunked_lm_head_single_sample_native_and_bf16_rounding():
         torch.testing.assert_close(
             st.gamma_sq_tensor(), expected.gamma_norm.square(), rtol=1e-10, atol=1e-12
         )
+    finally:
+        collector.uninstall()
+
+
+def test_gdn_preserves_checkpoint_parameter_names():
+    model = GatedDeltaNet(4, dtype=DT)
+    state = model.state_dict()
+    assert "A_log" in state
+    assert "a_log" not in state
+    restored = GatedDeltaNet(4, dtype=DT)
+    restored.load_state_dict(state, strict=True)
+    assert "A_log" in dict(restored.named_parameters())
+    x = torch.randn(3, 4, dtype=DT)
+    torch.testing.assert_close(model(x), restored(x))
+
+
+@pytest.mark.parametrize("match_dtype", [False, True])
+@pytest.mark.parametrize("fused", [False, True])
+def test_native_oracle_epsilon_mask_and_hook_cleanup(match_dtype, fused):
+    torch.manual_seed(41)
+    model = nn.LayerNorm(4, dtype=DT)
+    params = dict(model.named_parameters())
+    q = {name: torch.randn_like(param) for name, param in params.items()}
+    scales = {name: torch.tensor([0.1, 0.4, 0.8, 1.2], dtype=DT) for name in params}
+    x = torch.randn(3, 4, dtype=DT)
+    grads = dict(zip(params, torch.autograd.grad(model(x).square().sum(), tuple(params.values())), strict=True))
+    scaled = {name: grad * scales[name] for name, grad in grads.items()}
+    expected_dot = sum((grad * q[name]).sum() for name, grad in scaled.items())
+    expected_norm = sum(grad.square().sum() for grad in scaled.values())
+    masked_dot = sum((grad * q[name] * (scales[name] >= 0.4)).sum() for name, grad in scaled.items())
+    masked_norm = sum((grad.square() * (scales[name] >= 0.4)).sum() for name, grad in scaled.items())
+    collector = InfluenceCollector(
+        model, q=q, precond=scales, loss_denom_n=1.0, single_sample_native=True,
+        match_native_gradient_dtype=match_dtype, fused_reductions=fused,
+    )
+    collector.native_oracle = True
+    collector.eps_scale_threshold = 0.4
+    collector.install()
+    try:
+        for iteration in range(2):
+            model.zero_grad(set_to_none=True)
+            with collector.collect(sample_id=str(iteration), boundaries=[0, 3]) as stats:
+                model(x).square().sum().backward()
+            assert stats.seen_parameters == set(params)
+            assert collector.oracle_stats is not None
+            assert collector.oracle_eps_stats is not None
+            for result in (stats, collector.oracle_stats):
+                torch.testing.assert_close(result.dot_tensor()[0], expected_dot)
+                torch.testing.assert_close(result.gamma_sq_tensor()[0], expected_norm)
+            torch.testing.assert_close(collector.oracle_eps_stats.dot_tensor()[0], masked_dot)
+            torch.testing.assert_close(collector.oracle_eps_stats.gamma_sq_tensor()[0], masked_norm)
     finally:
         collector.uninstall()
 

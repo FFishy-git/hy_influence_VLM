@@ -63,20 +63,7 @@ def embedding_norm2(
     scale: float = 1.0,
 ) -> Tensor:
     """Compute per-sample ``||G_i||^2``, summing repeated token IDs before squaring."""
-    idx, b = _prepare(indices, backprop, boundaries, scale, padding_idx)
-    out = torch.empty(len(boundaries) - 1, dtype=torch.float64, device=b.device)
-    for i, (start, end) in enumerate(zip(boundaries, boundaries[1:])):
-        if end == start:
-            out[i] = 0.0
-            continue
-        sample_idx, sample_b = idx[start:end], b[start:end]
-        unique, inverse = torch.unique(sample_idx, return_inverse=True)
-        aggregate = torch.zeros(
-            (unique.numel(), sample_b.shape[-1]), dtype=b.dtype, device=b.device
-        )
-        aggregate.index_add_(0, inverse.to(b.device), sample_b)
-        out[i] = aggregate.square().sum(dtype=torch.float64)
-    return out
+    return _embedding_norm2(indices, backprop, boundaries, padding_idx, scale)
 
 
 @torch.no_grad()
@@ -90,8 +77,19 @@ def embedding_preconditioned_norm2(
     scale: float = 1.0,
 ) -> Tensor:
     """Compute per-sample ``||P(G_i)||^2`` for an embedding table."""
+    return _embedding_norm2(indices, backprop, boundaries, padding_idx, scale, weight_scale)
+
+
+def _embedding_norm2(
+    indices: Tensor,
+    backprop: Tensor,
+    boundaries: Sequence[int],
+    padding_idx: int | None,
+    scale: float,
+    weight_scale: Tensor | None = None,
+) -> Tensor:
     idx, b = _prepare(indices, backprop, boundaries, scale, padding_idx)
-    ws = weight_scale.to(b.dtype)
+    ws = weight_scale.to(b.dtype) if weight_scale is not None else None
     out = torch.empty(len(boundaries) - 1, dtype=torch.float64, device=b.device)
     for i, (start, end) in enumerate(zip(boundaries, boundaries[1:])):
         if end == start:
@@ -103,6 +101,8 @@ def embedding_preconditioned_norm2(
             (unique.numel(), sample_b.shape[-1]), dtype=b.dtype, device=b.device
         )
         aggregate.index_add_(0, inverse.to(b.device), sample_b)
-        rows = ws[unique] if ws.device == b.device else ws[unique.cpu()].to(b.device)
-        out[i] = (aggregate * rows).square().sum(dtype=torch.float64)
+        if ws is not None:
+            rows = ws[unique] if ws.device == b.device else ws[unique.cpu()].to(b.device)
+            aggregate = aggregate * rows
+        out[i] = aggregate.square().sum(dtype=torch.float64)
     return out

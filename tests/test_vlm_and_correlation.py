@@ -6,13 +6,11 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-import pytest
 from scipy.stats import pearsonr, spearmanr
 import torch
 
 from contrastive_is.data.jsonl import load_candidate_jsonl, load_paired_reference_jsonl
 from contrastive_is.data.processor import (
-    SampleProcessor,
     collate_packed_samples,
     load_image,
 )
