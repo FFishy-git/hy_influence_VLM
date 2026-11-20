@@ -1,0 +1,41 @@
+# Example configuration for single-checkpoint contrastive influence scoring.
+# Relative paths resolve relative to the directory containing this file.
+
+[checkpoint]
+# Local HuggingFace model directory (architecture + config + optional base weights).
+model_path = "../artifacts/hf_model"
+# PyTorch Distributed Checkpoint (DCP) directory containing exact
+# training model weights + AdamW optimizer state (`exp_avg_sq` and `step`).
+dcp_path = "../artifacts/ckpt_dcp"
+tokenizer_path = "../artifacts/hf_model"
+profile = "default"
+dtype = "float32"
+multimodal = false
+use_adamw_preconditioner = true
+
+[reference]
+# Paired contrastive JSONL files with {"sample_id", "positive", "negative"}.
+pairs = ["../data/reference_pairs.jsonl"]
+
+[candidates]
+# Candidate JSONL file to rank by contrastive influence cosine similarity.
+source = "../data/candidates.jsonl"
+
+[output]
+directory = "../runs/single_ckpt_run"
+
+[processor]
+max_seq_len = 32768
+max_video_frames = 16
+video_fps = 2.0
+
+[execution]
+attn_implementation = "eager"
+sample_reduction = "mean"
+max_pack_tokens = 2048
+combined_stats = true
+fused_reductions = false
+oracle_check_packs = 1
+oracle_rtol = 1e-4
+verify_workers = 4
+verify_mode = "full"

@@ -1,0 +1,47 @@
+# End-to-end TOML configuration for a locally generated synthetic image dataset.
+# Generate it first: python examples/image2000_correlation/generate_synthetic.py
+#
+# Run on 8 GPUs with FSDP2 (for 30B+ MoE-VLMs; set fsdp2 = false for <=14B VLMs):
+#   torchrun --nproc-per-node=8 -m contrastive_is pipeline \
+#     --config configs/image2000_correlation.example.toml
+
+[checkpoint]
+model_path = "/path/to/hf_vlm_or_moe_vlm_checkpoint"
+# Required for AdamW-preconditioned scores. Must match the loaded model dtype/scope.
+dcp_path = "/path/to/dcp_step_checkpoint"
+profile = "moe_vlm_frozen_vision"
+dtype = "bfloat16"
+multimodal = true
+use_adamw_preconditioner = true
+
+[processor]
+max_seq_len = 32768
+max_pixels = 1048576
+max_total_pixels = 2097152
+
+[reference]
+pairs = ["../datasets/synthetic_correlation/reference_pairs.jsonl"]
+stratum = "image"
+
+[candidates]
+source = "../datasets/synthetic_correlation/candidates.jsonl"
+
+[correlation]
+labels = "../datasets/synthetic_correlation/quality_labels.jsonl"
+bootstrap_draws = 1000
+bootstrap_seed = 271828
+
+[execution]
+fsdp2 = true
+attn_implementation = "sdpa"
+sample_reduction = "mean"
+num_workers = 4
+log_every = 10
+combined_stats = true
+oracle_check_packs = 1
+oracle_rtol = 1e-2
+verify_workers = 4
+verify_mode = "full"
+
+[output]
+directory = "../runs/synthetic_correlation_run"

@@ -1,0 +1,13 @@
+include README.md PUBLICATION.md SECURITY.md
+include LICENSE
+recursive-include configs *.toml
+recursive-include examples *.py *.md
+recursive-include tests *.py
+recursive-include scripts *.py
+include datasets/README.md
+prune datasets/image200_correlation
+prune datasets/image2000_correlation
+prune datasets/synthetic_correlation
+prune runs
+prune artifacts
+global-exclude __pycache__ *.py[cod] *.distcp
